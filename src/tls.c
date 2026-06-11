@@ -9888,6 +9888,68 @@ static int TLSX_KeyShare_ProcessEcc(WOLFSSL* ssl, KeyShareEntry* keyShareEntry)
                 ssl->arrays->preMasterSecret, &ssl->arrays->preMasterSz);
 }
 
+#if defined(HAVE_BINDING_HASH)
+/* Approach B (thesis): bind the ML-KEM shared secret to its key-share inputs by
+ * replacing it in place with Hash(pk || ct || ss), using the handshake's
+ * negotiated hash. Done here in the KEM layer while pk, ct and ss are all still
+ * live, so the TLS 1.3 key schedule is left untouched and simply receives the
+ * bound secret. 'ss' is the shared-secret buffer (ssl->arrays->preMasterSecret);
+ * on success it holds the digest and *ssSz becomes the digest length. The client
+ * and server MUST pass identical pk, ct and ss in this order or they derive
+ * different keys and the handshake fails. */
+static int ModKemHashInPlace(WOLFSSL* ssl, const byte* pk, word32 pkSz,
+                             const byte* ct, word32 ctSz, byte* ss, word32* ssSz)
+{
+    wc_HashAlg       hash;
+    byte             digest[WC_MAX_DIGEST_SIZE];
+    enum wc_HashType hashType = WC_HASH_TYPE_NONE;
+    int              digestSz;
+    int              ret;
+
+    /* Derive the handshake hash from the negotiated TLS 1.3 cipher suite.
+     * ssl->specs cannot be used here: on the client this runs while parsing the
+     * ServerHello extensions (key-share processing), which happens *before*
+     * SetCipherSpecs() populates ssl->specs. The selected cipher-suite bytes are
+     * already set on both peers at this point, so derive the hash from them. */
+    if (ssl->options.cipherSuite0 == TLS13_BYTE) {
+        switch (ssl->options.cipherSuite) {
+        #ifdef WOLFSSL_SHA384
+            case TLS_AES_256_GCM_SHA384:
+                hashType = WC_HASH_TYPE_SHA384;
+                break;
+        #endif
+            default:
+                /* AES-128-GCM, CHACHA20-POLY1305, AES-128-CCM[_8]: SHA-256. */
+                hashType = WC_HASH_TYPE_SHA256;
+                break;
+        }
+    }
+
+    digestSz = wc_HashGetDigestSize(hashType);
+    if (hashType == WC_HASH_TYPE_NONE || digestSz <= 0)
+        return HASH_TYPE_E;
+
+    ret = wc_HashInit_ex(&hash, hashType, ssl->heap, ssl->devId);
+    if (ret == 0)
+        ret = wc_HashUpdate(&hash, hashType, pk, pkSz);
+    if (ret == 0)
+        ret = wc_HashUpdate(&hash, hashType, ct, ctSz);
+    if (ret == 0)
+        ret = wc_HashUpdate(&hash, hashType, ss, *ssSz);
+    if (ret == 0)
+        ret = wc_HashFinal(&hash, hashType, digest);
+    wc_HashFree(&hash, hashType);
+
+    if (ret == 0) {
+        ForceZero(ss, *ssSz);
+        XMEMCPY(ss, digest, (word32)digestSz);
+        *ssSz = (word32)digestSz;
+    }
+    ForceZero(digest, sizeof(digest));
+    return ret;
+}
+#endif /* HAVE_BINDING_HASH */
+
 #if defined(WOLFSSL_HAVE_MLKEM) && !defined(WOLFSSL_MLKEM_NO_DECAPSULATE)
 /* Process the Kyber key share extension on the client side.
  *
@@ -9995,6 +10057,13 @@ static int TLSX_KeyShare_ProcessPqcClient_ex(WOLFSSL* ssl,
     if (ret == 0) {
         *ssOutSz = ssSz;
     }
+#if defined(HAVE_BINDING_HASH)
+    if (ret == 0) {
+        ret = ModKemHashInPlace(ssl, keyShareEntry->pubKey,
+                                keyShareEntry->pubKeyLen, keyShareEntry->ke,
+                                ctSz, ssOutput, ssOutSz);
+    }
+#endif
 
     wc_KyberKey_Free(kem);
 
@@ -10748,6 +10817,12 @@ static int TLSX_KeyShare_HandlePqcKeyServer(WOLFSSL* ssl,
             WOLFSSL_MSG("wc_KyberKey encapsulation failure.");
         }
     }
+
+#if defined(HAVE_BINDING_HASH)
+    if (ret == 0) {
+        ret = ModKemHashInPlace(ssl, clientData, pubSz, ciphertext, ctSz,ssOutput, &ssSz);
+    }
+#endif
 
     if (ret == 0) {
         XFREE(keyShareEntry->ke, ssl->heap, DYNAMIC_TYPE_PUBLIC_KEY);

@@ -2146,6 +2146,16 @@ then
     ENABLED_TLS13="no"
 fi
 
+AC_ARG_ENABLE([bindinghash],
+    [AS_HELP_STRING([--enable-bindinghash],
+        [Bind KEM public key and ciphertext into the TLS 1.3 shared secret (default: disabled)])],
+    [ENABLED_BINDINGHASH=$enableval],
+    [ENABLED_BINDINGHASH=no])
+
+if test "x$ENABLED_BINDINGHASH" = "xyes"; then
+    AM_CFLAGS="$AM_CFLAGS -DHAVE_BINDING_HASH"
+fi
+
 # QUIC support
 AC_ARG_ENABLE([quic],
     [AS_HELP_STRING([--enable-quic],[Enable QUIC API with wolfSSL TLS v1.3 (default: disabled)])],
