@@ -9939,25 +9939,30 @@ static int ModKemHashInPlace(WOLFSSL* ssl, const byte* pk, word32 pkSz,
     enum wc_HashType hashType = WC_HASH_TYPE_NONE;
     int              digestSz;
     int              ret;
+#ifdef BINDING_HASH_TIMING
+    /* function-scope so they span from the start of the work to the end */
+    static uint64_t  timer_ovh = 0;
+    static int       ovh_done  = 0;
+    uint64_t         bh_t0, bh_t1;
+#endif
 
     /* Single-binary A/B toggle: if BINDING_HASH_OFF is set in the environment,
      * skip the binding hash entirely and leave ss as the raw KEM shared secret
      * (== the "unbound" behaviour). Read once and cached, so the two A/B arms
      * are the IDENTICAL binary differing only by this env var -- no build-layout
      * confound. Both peers must agree, so set the env on client AND server. */
-     {
-    #ifdef BINDING_HASH_TIMING
-        {
-        static uint64_t timer_ovh = 0;
-        static int      ovh_done  = 0;
-        uint64_t bh_t0, bh_t1;
-        if (!ovh_done) { timer_ovh = bh_timer_overhead(); ovh_done = 1; }
-        bh_t0 = bh_now_ns();
-    #endif
+    {
         static int bh_off = -1;
         if (bh_off < 0) bh_off = (XGETENV("BINDING_HASH_OFF") != NULL);
         if (bh_off) return 0;
     }
+
+#ifdef BINDING_HASH_TIMING
+    /* Time the entire modification (all of ModKemHashInPlace on this peer),
+     * not just the hash primitive. Overhead is calibrated once, before t0. */
+    if (!ovh_done) { timer_ovh = bh_timer_overhead(); ovh_done = 1; }
+    bh_t0 = bh_now_ns();
+#endif
 
     /* Derive the handshake hash from the negotiated TLS 1.3 cipher suite.
      * ssl->specs cannot be used here: on the client this runs while parsing the
@@ -9995,11 +10000,10 @@ static int ModKemHashInPlace(WOLFSSL* ssl, const byte* pk, word32 pkSz,
         *ssSz = (word32)digestSz;
     }
     ForceZero(digest, sizeof(digest));
-    #ifdef BINDING_HASH_TIMING
-        bh_t1 = bh_now_ns();
-        g_binding_hash_ns = (bh_t1 - bh_t0 > timer_ovh) ? (bh_t1 - bh_t0 - timer_ovh) : 0;
-        }
-    #endif
+#ifdef BINDING_HASH_TIMING
+    bh_t1 = bh_now_ns();
+    g_binding_hash_ns = (bh_t1 - bh_t0 > timer_ovh) ? (bh_t1 - bh_t0 - timer_ovh) : 0;
+#endif
     return ret;
 }
 #endif /* HAVE_BINDING_HASH */
