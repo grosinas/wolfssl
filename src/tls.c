@@ -125,6 +125,7 @@
 #include <wolfssl/wolfcrypt/hash.h>
 #include <wolfssl/wolfcrypt/hmac.h>
 #include <wolfssl/wolfcrypt/kdf.h>
+#include <time.h>   /* clock_gettime for the in-situ binding-hash timer */
 #ifdef NO_INLINE
     #include <wolfssl/wolfcrypt/misc.h>
 #else
@@ -9897,6 +9898,39 @@ static int TLSX_KeyShare_ProcessEcc(WOLFSSL* ssl, KeyShareEntry* keyShareEntry)
  * on success it holds the digest and *ssSz becomes the digest length. The client
  * and server MUST pass identical pk, ct and ss in this order or they derive
  * different keys and the handshake fails. */
+#ifdef BINDING_HASH_TIMING
+/* In-situ binding-hash timing (CLOCK_MONOTONIC_RAW), compiled in ONLY for the
+ * "bound-timed" hook build (-DBINDING_HASH_TIMING). The clean bound build for
+ * the A/B deployment campaign omits all of this, so its binary is unmodified
+ * and carries zero timing overhead. g_binding_hash_ns holds the duration of
+ * the last real binding hash this process computed (minus the timer's own
+ * overhead); client_hook.c / server_hook.c read it via `extern`. */
+uint64_t g_binding_hash_ns = 0;
+
+static uint64_t bh_now_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+/* Median cost of an empty clock_gettime pair (the vDSO timer overhead),
+ * measured once per process and subtracted from the in-situ hash timing. */
+static uint64_t bh_timer_overhead(void)
+{
+    enum { N = 1024 };
+    uint64_t s[N];
+    int i, j;
+    for (i = 0; i < N; i++) { uint64_t a = bh_now_ns(); s[i] = bh_now_ns() - a; }
+    for (i = 1; i < N; i++) {            /* insertion sort -> median */
+        uint64_t v = s[i];
+        for (j = i; j > 0 && s[j-1] > v; j--) s[j] = s[j-1];
+        s[j] = v;
+    }
+    return s[N/2];
+}
+#endif /* BINDING_HASH_TIMING */
+
 static int ModKemHashInPlace(WOLFSSL* ssl, const byte* pk, word32 pkSz,
                              const byte* ct, word32 ctSz, byte* ss, word32* ssSz)
 {
@@ -9905,6 +9939,25 @@ static int ModKemHashInPlace(WOLFSSL* ssl, const byte* pk, word32 pkSz,
     enum wc_HashType hashType = WC_HASH_TYPE_NONE;
     int              digestSz;
     int              ret;
+
+    /* Single-binary A/B toggle: if BINDING_HASH_OFF is set in the environment,
+     * skip the binding hash entirely and leave ss as the raw KEM shared secret
+     * (== the "unbound" behaviour). Read once and cached, so the two A/B arms
+     * are the IDENTICAL binary differing only by this env var -- no build-layout
+     * confound. Both peers must agree, so set the env on client AND server. */
+     {
+    #ifdef BINDING_HASH_TIMING
+        {
+        static uint64_t timer_ovh = 0;
+        static int      ovh_done  = 0;
+        uint64_t bh_t0, bh_t1;
+        if (!ovh_done) { timer_ovh = bh_timer_overhead(); ovh_done = 1; }
+        bh_t0 = bh_now_ns();
+    #endif
+        static int bh_off = -1;
+        if (bh_off < 0) bh_off = (XGETENV("BINDING_HASH_OFF") != NULL);
+        if (bh_off) return 0;
+    }
 
     /* Derive the handshake hash from the negotiated TLS 1.3 cipher suite.
      * ssl->specs cannot be used here: on the client this runs while parsing the
@@ -9930,22 +9983,23 @@ static int ModKemHashInPlace(WOLFSSL* ssl, const byte* pk, word32 pkSz,
         return HASH_TYPE_E;
 
     ret = wc_HashInit_ex(&hash, hashType, ssl->heap, ssl->devId);
-    if (ret == 0)
-        ret = wc_HashUpdate(&hash, hashType, pk, pkSz);
-    if (ret == 0)
-        ret = wc_HashUpdate(&hash, hashType, ct, ctSz);
-    if (ret == 0)
-        ret = wc_HashUpdate(&hash, hashType, ss, *ssSz);
-    if (ret == 0)
-        ret = wc_HashFinal(&hash, hashType, digest);
+    if (ret == 0) ret = wc_HashUpdate(&hash, hashType, pk, pkSz);
+    if (ret == 0) ret = wc_HashUpdate(&hash, hashType, ct, ctSz);
+    if (ret == 0) ret = wc_HashUpdate(&hash, hashType, ss, *ssSz);
+    if (ret == 0) ret = wc_HashFinal(&hash, hashType, digest);
     wc_HashFree(&hash, hashType);
-
+    
     if (ret == 0) {
         ForceZero(ss, *ssSz);
         XMEMCPY(ss, digest, (word32)digestSz);
         *ssSz = (word32)digestSz;
     }
     ForceZero(digest, sizeof(digest));
+    #ifdef BINDING_HASH_TIMING
+        bh_t1 = bh_now_ns();
+        g_binding_hash_ns = (bh_t1 - bh_t0 > timer_ovh) ? (bh_t1 - bh_t0 - timer_ovh) : 0;
+        }
+    #endif
     return ret;
 }
 #endif /* HAVE_BINDING_HASH */
